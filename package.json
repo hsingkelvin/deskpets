@@ -1,0 +1,86 @@
+{
+  "name": "deskpets",
+  "productName": "DeskPets",
+  "version": "1.0.0",
+  "description": "桌面萌寵：在電腦桌面上走來走去的小動物（貓咪、柴犬、狐狸、兔子、企鵝、鸚鵡）",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "electron-builder",
+    "dist:mac": "electron-builder --mac",
+    "dist:win": "electron-builder --win",
+    "dist:all": "electron-builder --mac --win"
+  },
+  "devDependencies": {
+    "electron": "^33.0.0",
+    "electron-builder": "^25.1.8"
+  },
+  "build": {
+    "appId": "com.kelvin.deskpets",
+    "productName": "DeskPets",
+    "files": [
+      "main.js",
+      "preload.js",
+      "index.html",
+      "pets.js",
+      "sound.js",
+      "sounds/**",
+      "sprites/**",
+      "assets/**"
+    ],
+    "directories": {
+      "buildResources": "build"
+    },
+    "mac": {
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "universal"
+          ]
+        }
+      ],
+      "category": "public.app-category.entertainment",
+      "identity": "-",
+      "artifactName": "DeskPets-mac.${ext}",
+      "extendInfo": {
+        "LSUIElement": true
+      }
+    },
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "artifactName": "DeskPets-Windows-Setup.${ext}",
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "DeskPets 桌面萌寵"
+    },
+    "portable": {
+      "artifactName": "DeskPets-Windows-Portable.${ext}"
+    },
+    "dmg": {
+      "title": "DeskPets"
+    },
+    "publish": null
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hsingkelvin/deskpets.git"
+  }
+}

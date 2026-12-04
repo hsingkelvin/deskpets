@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DeskPets 桌面萌寵｜下載</title>
+<meta name="description" content="在 Mac 和 Windows 桌面上走來走去的小動物。一個下載按鈕，自動判斷你的電腦。">
+<style>
+  :root {
+    --bg: #f5f1ea; --ink: #3f352d; --sub: #8a7d70; --line: #e2d9cc;
+    --fur: #a68d6f; --accent: #6e5a47; --accent-ink: #fffaf3; --card: #fbf8f3;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang TC", "Microsoft JhengHei", "Noto Sans TC", "Segoe UI", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 72px 24px 56px; text-align: center; }
+  h1 { font-size: clamp(34px, 6vw, 52px); letter-spacing: .02em; margin: 0 0 12px; font-weight: 700; }
+  .lead { color: var(--sub); font-size: 18px; line-height: 1.7; margin: 0 0 36px; }
+
+  .stage { position: relative; height: 150px; margin: 8px 0 40px; overflow: hidden; }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .ground { position: absolute; left: 0; right: 0; bottom: 18px; height: 1px; background: var(--line); }
+
+  .btn { display: inline-flex; align-items: center; gap: 12px; padding: 18px 34px; border-radius: 14px;
+    background: var(--accent); color: var(--accent-ink); text-decoration: none; font-size: 20px; font-weight: 600;
+    box-shadow: 0 6px 18px rgba(110, 90, 71, .22); transition: transform .15s ease, box-shadow .15s ease; }
+  .btn:hover { transform: translateY(-1px); box-shadow: 0 10px 24px rgba(110, 90, 71, .28); }
+  .btn svg { width: 22px; height: 22px; fill: currentColor; }
+  .btn[aria-disabled="true"] { background: #b9ad9f; box-shadow: none; pointer-events: none; }
+  .detected { margin: 14px 0 0; color: var(--sub); font-size: 14px; }
+  .other { margin-top: 8px; font-size: 14px; }
+  .other button { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+
+  .all { display: none; margin: 18px auto 0; max-width: 460px; text-align: left; background: var(--card);
+    border: 1px solid var(--line); border-radius: 12px; padding: 6px 18px; }
+  .all.open { display: block; }
+  .all a { display: flex; justify-content: space-between; padding: 12px 0; color: var(--ink); text-decoration: none; border-bottom: 1px solid var(--line); }
+  .all a:last-child { border-bottom: 0; }
+  .all a span:last-child { color: var(--sub); font-size: 13px; }
+
+  .help { margin: 48px auto 0; max-width: 560px; text-align: left; background: var(--card); border: 1px solid var(--line);
+    border-radius: 14px; padding: 20px 24px; line-height: 1.75; font-size: 15px; }
+  .help h2 { font-size: 16px; margin: 0 0 6px; }
+  .help ol { margin: 0; padding-left: 20px; }
+  .help code { background: #efe8dd; padding: 1px 6px; border-radius: 5px; font-size: 13px; }
+  .note { color: var(--sub); font-size: 13px; margin-top: 36px; line-height: 1.7; }
+  .warn { display: none; color: #9a5b3c; font-size: 14px; margin-top: 18px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>DeskPets 桌面萌寵</h1>
+  <p class="lead">貓咪、柴犬、狐狸、兔子、企鵝、鸚鵡，在你的桌面上走來走去、<br>跟著游標玩、累了就趴下睡覺。</p>
+
+  <div class="stage" aria-hidden="true"><div class="ground"></div><canvas id="stage"></canvas></div>
+
+  <a id="dl" class="btn" href="#" aria-disabled="true">
+    <svg id="icon" viewBox="0 0 24 24"></svg><span id="label">正在判斷你的電腦…</span>
+  </a>
+  <p class="detected" id="detected"></p>
+  <p class="other"><button id="toggle" type="button">需要其他版本？</button></p>
+  <div class="all" id="all">
+    <a data-file="DeskPets-mac.dmg"><span>macOS（Intel／Apple 晶片通用）</span><span>.dmg</span></a>
+    <a data-file="DeskPets-Windows-Setup.exe"><span>Windows 安裝版</span><span>.exe</span></a>
+    <a data-file="DeskPets-Windows-Portable.exe"><span>Windows 免安裝版</span><span>.exe</span></a>
+  </div>
+  <p class="warn" id="warn"></p>
+
+  <section class="help" id="help"></section>
+
+  <p class="note">DeskPets 目前沒有付費的開發者簽章，所以第一次打開時系統會多問一次，照上面的步驟允許即可。<br>
+    <a id="releases" href="#" style="color:inherit">所有版本與更新紀錄</a></p>
+</main>
+
+<script>
+  // 由自動發布流程填入 GitHub 專案名稱（例如 kelvin/deskpets）
+  const REPO = '__REPO__';
+  const base = `https://github.com/${REPO}/releases/latest/download/`;
+  const files = { mac: 'DeskPets-mac.dmg', win: 'DeskPets-Windows-Setup.exe' };
+
+  const ICONS = {
+    mac: '<path d="M16.4 12.6c0-2.3 1.9-3.4 2-3.5-1.1-1.6-2.8-1.8-3.4-1.8-1.4-.1-2.8.9-3.5.9-.7 0-1.8-.9-3-.8-1.5 0-3 .9-3.8 2.3-1.6 2.8-.4 7 1.2 9.3.8 1.1 1.7 2.4 2.9 2.3 1.2 0 1.6-.7 3-.7s1.8.7 3 .7c1.3 0 2.1-1.1 2.8-2.3.9-1.3 1.3-2.6 1.3-2.6-.1 0-2.5-1-2.5-3.8zM14.1 5.9c.6-.8 1.1-1.8 1-2.9-.9 0-2.1.6-2.7 1.4-.6.7-1.1 1.8-1 2.8 1 .1 2.1-.5 2.7-1.3z"/>',
+    win: '<path d="M3 5.5 10 4.5v7H3zM11 4.4 21 3v8.5H11zM3 12.5h7v7l-7-1zM11 12.5h10V21l-10-1.4z"/>',
+  };
+  const HELP = {
+    mac: `<h2>Mac 第一次打開</h2><ol>
+      <li>打開下載的 <code>DeskPets-mac.dmg</code>，把 DeskPets 拖進「應用程式」</li>
+      <li>在「應用程式」裡對 DeskPets 按<b>右鍵 → 打開</b>，再按一次「打開」</li>
+      <li>如果顯示無法打開：到「系統設定 → 隱私權與安全性」最下面按「強制打開」</li>
+      <li>右上角選單列出現肉球圖示就成功了</li></ol>`,
+    win: `<h2>Windows 第一次打開</h2><ol>
+      <li>執行下載的 <code>DeskPets-Windows-Setup.exe</code></li>
+      <li>如果出現「Windows 已保護您的電腦」：點<b>「其他資訊」→「仍要執行」</b></li>
+      <li>安裝完會自動啟動，桌面和開始選單也會有捷徑</li>
+      <li>右下角系統匣出現肉球圖示就成功了</li></ol>`,
+  };
+
+  // 判斷作業系統（新瀏覽器用 userAgentData，舊的看 userAgent）
+  function detectOS() {
+    const ua = navigator.userAgent || '';
+    const plat = (navigator.userAgentData && navigator.userAgentData.platform) || navigator.platform || '';
+    const s = `${plat} ${ua}`;
+    if (/iPhone|iPad|iPod|Android/i.test(s) || (/Mac/i.test(s) && navigator.maxTouchPoints > 1)) return 'mobile';
+    if (/Win/i.test(s)) return 'win';
+    if (/Mac/i.test(s)) return 'mac';
+    if (/Linux|CrOS/i.test(s)) return 'linux';
+    return 'unknown';
+  }
+
+  const os = detectOS();
+  const ready = !REPO.includes('__');
+  const dl = document.getElementById('dl');
+  const label = document.getElementById('label');
+  const detected = document.getElementById('detected');
+  const warn = document.getElementById('warn');
+  document.getElementById('releases').href = ready ? `https://github.com/${REPO}/releases` : '#';
+  document.querySelectorAll('#all a').forEach((a) => { a.href = ready ? base + a.dataset.file : '#'; });
+  document.getElementById('toggle').onclick = () => document.getElementById('all').classList.toggle('open');
+
+  if (os === 'mac' || os === 'win') {
+    dl.href = ready ? base + files[os] : '#';
+    dl.removeAttribute('aria-disabled');
+    document.getElementById('icon').innerHTML = ICONS[os];
+    label.textContent = os === 'mac' ? '下載 macOS 版' : '下載 Windows 版';
+    detected.textContent = os === 'mac' ? '已自動偵測：macOS（Intel 與 Apple 晶片都可以用）' : '已自動偵測：Windows 10／11（64 位元）';
+    document.getElementById('help').innerHTML = HELP[os];
+  } else {
+    label.textContent = os === 'mobile' ? '請在電腦上下載' : '目前支援 macOS 與 Windows';
+    detected.textContent = os === 'mobile' ? 'DeskPets 是電腦桌面程式，手機和平板無法使用。' : '沒有偵測到 macOS 或 Windows，可以在下方挑選版本。';
+    document.getElementById('all').classList.add('open');
+    document.getElementById('help').innerHTML = HELP.mac + '<br>' + HELP.win;
+  }
+  if (!ready) { warn.style.display = 'block'; warn.textContent = '（預覽模式：發布到 GitHub 後，下載連結會自動生效）'; }
+
+  // 頁首：DeskPets 的貓走過去
+  const cv = document.getElementById('stage'), cx = cv.getContext('2d');
+  const strip = new Image(); strip.src = 'cat-walk.png';
+  const FW = 155, FH = 124, N = 21, AX = 76, AY = 119, SC = 0.95;
+  const tint = document.createElement('canvas'); tint.width = FW; tint.height = FH;
+  const tc = tint.getContext('2d');
+  let x = -120, t0 = performance.now();
+  function frame(now) {
+    const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
+    if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
+    cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, w, h);
+    if (strip.complete && strip.naturalWidth) {
+      const f = Math.floor((now - t0) / 40) % N;
+      tc.globalCompositeOperation = 'copy'; tc.drawImage(strip, f * FW, 0, FW, FH, 0, 0, FW, FH);
+      tc.globalCompositeOperation = 'source-in'; tc.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--fur'); tc.fillRect(0, 0, FW, FH);
+      x += 0.9; if (x > w + 120) x = -120;
+      cx.drawImage(tint, x - AX * SC, h - 18 - AY * SC, FW * SC, FH * SC);
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+</script>
+</body>
+</html>

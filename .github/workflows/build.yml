@@ -1,0 +1,81 @@
+# DeskPets 自動打包＋發布＋下載頁
+# 推到 main（或在 Actions 頁按 Run workflow）就會：
+#   1. 在 Mac 機器上做出 DeskPets-mac.dmg（Intel 與 Apple 晶片通用）
+#   2. 在 Windows 機器上做出 DeskPets-Windows-Setup.exe（安裝版）與 DeskPets-Windows-Portable.exe（免安裝）
+#   3. 發布成 GitHub Release（版本號取自 package.json）
+#   4. 更新下載頁（GitHub Pages）：一個網址，自動判斷使用者是 Mac 還是 Windows
+name: build-and-release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install
+      - name: Build
+        run: npx electron-builder --publish never ${{ matrix.os == 'macos-latest' && '--mac' || '--win' }}
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: |
+            dist/DeskPets-mac.dmg
+            dist/DeskPets-Windows-Setup.exe
+            dist/DeskPets-Windows-Portable.exe
+          if-no-files-found: ignore
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - name: Read version
+        id: v
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.v.outputs.version }}
+          name: DeskPets ${{ steps.v.outputs.version }}
+          make_latest: true
+          files: out/*
+          body: |
+            下載頁會自動判斷你的電腦：https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+            - macOS：DeskPets-mac.dmg（Intel / Apple 晶片通用）
+            - Windows：DeskPets-Windows-Setup.exe（安裝版）、DeskPets-Windows-Portable.exe（免安裝）
+
+  pages:
+    needs: release
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fill in repository name
+        run: sed -i "s#__REPO__#${GITHUB_REPOSITORY}#g" docs/index.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+      - id: deploy
+        uses: actions/deploy-pages@v4
