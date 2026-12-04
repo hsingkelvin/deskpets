@@ -1,104 +1,111 @@
 #!/usr/bin/env python3
 """
-DeskPets 素材處理工具
-把每支動物 GIF（白底）去背 → 切出有用到的影格 → 打包成 sprites/<id>.png（sprite sheet）
-並從姿勢參考圖（jpeg）抓出毛色調色盤，最後寫出 sprites/manifest.js 給程式讀。
+DeskPets 素材處理工具（v2：120 fps）
 
-用法：
-  python3 tools/build_sprites.py <素材資料夾>
-素材資料夾裡要有：cat.gif cat.jpg fox.gif fox.jpg ...（檔名 = 動物 id）
-需要：pip install pillow numpy scipy
+把每支動物 GIF（白底、25 fps）：
+  1. 去背
+  2. 切成動作片段
+  3. 用光流補幀成 120 fps（每兩張原始影格之間算出中間畫面）
+  4. 循環片段的「最後一張 → 第一張」也用補幀接起來，不會跳格、不會倒帶
+  5. 打包成 sprites/<id>.webp + sprites/manifest.js
+
+用法：python3 tools/build_sprites.py [素材資料夾=source] [--only cat,fox]
+需要：pip install pillow numpy scipy opencv-python-headless
 """
-import json, sys, os
+import json, sys, os, time
 import numpy as np
 from PIL import Image
 from scipy import ndimage as ndi
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import interp  # noqa: E402
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, 'sprites')
-RES = 0.6          # 影格存成原尺寸的 60%（GIF 是 320×320）
-COLS = 16
-GROUND = 267       # 原 GIF 裡腳底的 y（六支 GIF 都一樣）
+SRC_FPS = 25
+OUT_FPS = 120
+BASE_RES = 0.62      # 影格存成原尺寸（320px）的比例，再乘上各動物的大小
+COLS = 24
+GROUND = 267         # 原 GIF 裡腳底的 y
 
-# ───────────── 每支 GIF 切成哪些動作片段 ─────────────
-# [起始格, 結束格(不含)]；mode: loop=循環 / pingpong=來回 / once=播一次
-# speed: 播這段時寵物在桌面上移動的速度（原尺寸 px/秒），0 = 原地
-# next: once 播完自動接哪一段
+# ───────────── 動物設定 ─────────────
+# size：桌面上的相對大小（貓 = 1）
+# 片段：f = [起始格, 結束格)，mode = loop（循環）/ once（播一次，接 next）
+#       face = 這段動物面向：1 右、-1 左、0 正面
+#       speed = 播這段時在桌面移動的速度（原尺寸 px/秒），依步幅估算，讓腳步對得上
 ANIMALS = {
-  'cat': {'name': '貓咪', 'clips': {
-    'idle':     {'f': [79, 86],   'mode': 'pingpong', 'fps': 10},
-    'walk':     {'f': [188, 209], 'mode': 'loop', 'speed': 105},
-    'stalk':    {'f': [16, 37],   'mode': 'loop', 'speed': 60},
-    'crouch':   {'f': [38, 49],   'mode': 'pingpong'},
-    'pounce':   {'f': [50, 69],   'mode': 'once', 'next': 'land', 'speed': 150},
-    'land':     {'f': [69, 78],   'mode': 'once', 'next': 'idle'},
-    'sit':      {'f': [88, 103],  'mode': 'pingpong', 'fps': 12},
-    'swat':     {'f': [105, 123], 'mode': 'pingpong'},
-    'stretch':  {'f': [125, 142], 'mode': 'once', 'next': 'idle'},
-    'look':     {'f': [144, 178], 'mode': 'once', 'next': 'idle'},
-    'liedown':  {'f': [271, 287], 'mode': 'once', 'next': 'lie'},
-    'lie':      {'f': [287, 299], 'mode': 'pingpong', 'fps': 6},
-    'getup':    {'f': [300, 309], 'mode': 'once', 'next': 'idle'},
-  }, 'jump': 'pounce', 'play': 'swat', 'fun': ['stretch', 'look'], 'run': 'walk', 'runMul': 2.2},
-  'shiba': {'name': '柴犬', 'clips': {
-    'idle':     {'f': [128, 136], 'mode': 'pingpong', 'fps': 10},
-    'walk':     {'f': [10, 16],   'mode': 'loop', 'speed': 120, 'fps': 18},
-    'run':      {'f': [10, 16],   'mode': 'loop', 'speed': 260, 'fps': 28},
-    'playbow':  {'f': [21, 30],   'mode': 'once', 'next': 'idle'},
-    'jump':     {'f': [31, 42],   'mode': 'once', 'next': 'land', 'speed': 140},
-    'land':     {'f': [44, 57],   'mode': 'once', 'next': 'idle'},
-    'sit':      {'f': [59, 72],   'mode': 'pingpong', 'fps': 10},
-    'liedown':  {'f': [73, 95],   'mode': 'once', 'next': 'lie'},
-    'lie':      {'f': [95, 110],  'mode': 'pingpong', 'fps': 8},
-    'getup':    {'f': [110, 127], 'mode': 'once', 'next': 'idle'},
+  'cat': {'name': '貓咪', 'size': 0.95, 'clips': {
+    'idle':     {'f': [79, 86],   'mode': 'loop', 'face': 1},
+    'walk':     {'f': [188, 209], 'mode': 'loop', 'face': -1, 'speed': 80},
+    'stalk':    {'f': [16, 37],   'mode': 'loop', 'face': 1, 'speed': 55},
+    'crouch':   {'f': [38, 49],   'mode': 'loop', 'face': 1},
+    'pounce':   {'f': [50, 69],   'mode': 'once', 'face': 1, 'next': 'land', 'speed': 150},
+    'land':     {'f': [69, 78],   'mode': 'once', 'face': 1, 'next': 'idle'},
+    'sit':      {'f': [88, 103],  'mode': 'loop', 'face': 1},
+    'swat':     {'f': [105, 123], 'mode': 'loop', 'face': 1},
+    'stretch':  {'f': [125, 142], 'mode': 'once', 'face': 1, 'next': 'idle'},
+    'look':     {'f': [144, 178], 'mode': 'once', 'face': 0, 'next': 'idle'},
+    'liedown':  {'f': [271, 287], 'mode': 'once', 'face': 1, 'next': 'lie'},
+    'lie':      {'f': [287, 299], 'mode': 'loop', 'face': 1},
+    'getup':    {'f': [300, 309], 'mode': 'once', 'face': 1, 'next': 'idle'},
+  }, 'jump': 'pounce', 'play': 'swat', 'fun': ['stretch', 'look'], 'run': 'stalk'},
+  'shiba': {'name': '柴犬', 'size': 1.1, 'clips': {
+    'idle':     {'f': [128, 136], 'mode': 'loop', 'face': 1},
+    'walk':     {'f': [10, 16],   'mode': 'loop', 'face': 1, 'speed': 210},
+    'playbow':  {'f': [21, 30],   'mode': 'once', 'face': 1, 'next': 'idle'},
+    'jump':     {'f': [31, 42],   'mode': 'once', 'face': 1, 'next': 'land', 'speed': 160},
+    'land':     {'f': [44, 57],   'mode': 'once', 'face': -1, 'next': 'idle'},
+    'sit':      {'f': [59, 72],   'mode': 'loop', 'face': 1},
+    'liedown':  {'f': [73, 95],   'mode': 'once', 'face': 1, 'next': 'lie'},
+    'lie':      {'f': [95, 110],  'mode': 'loop', 'face': 1},
+    'getup':    {'f': [110, 127], 'mode': 'once', 'face': 1, 'next': 'idle'},
   }, 'jump': 'jump', 'play': 'playbow', 'fun': ['playbow']},
-  'fox': {'name': '狐狸', 'clips': {
-    'idle':     {'f': [0, 6],     'mode': 'pingpong', 'fps': 8},
-    'walk':     {'f': [10, 16],   'mode': 'loop', 'speed': 90, 'fps': 16},
-    'run':      {'f': [10, 16],   'mode': 'loop', 'speed': 230, 'fps': 30},
-    'pounce':   {'f': [19, 30],   'mode': 'once', 'next': 'land', 'speed': 170},
-    'land':     {'f': [31, 42],   'mode': 'once', 'next': 'idle'},
-    'look':     {'f': [44, 56],   'mode': 'pingpong', 'fps': 10},
-    'sit':      {'f': [59, 70],   'mode': 'pingpong', 'fps': 10},
-    'liedown':  {'f': [72, 95],   'mode': 'once', 'next': 'lie'},
-    'lie':      {'f': [95, 110],  'mode': 'pingpong', 'fps': 6},
-    'getup':    {'f': [110, 128], 'mode': 'once', 'next': 'idle'},
+  'fox': {'name': '狐狸', 'size': 1.0, 'clips': {
+    'idle':     {'f': [0, 6],     'mode': 'loop', 'face': 1},
+    'walk':     {'f': [10, 16],   'mode': 'loop', 'face': 1, 'speed': 150},
+    'pounce':   {'f': [19, 30],   'mode': 'once', 'face': 1, 'next': 'land', 'speed': 190},
+    'land':     {'f': [31, 42],   'mode': 'once', 'face': 1, 'next': 'idle'},
+    'look':     {'f': [44, 56],   'mode': 'loop', 'face': 0},
+    'sit':      {'f': [59, 70],   'mode': 'loop', 'face': 1},
+    'liedown':  {'f': [72, 95],   'mode': 'once', 'face': 1, 'next': 'lie'},
+    'lie':      {'f': [95, 110],  'mode': 'loop', 'face': 1},
+    'getup':    {'f': [110, 128], 'mode': 'once', 'face': 1, 'next': 'idle'},
   }, 'jump': 'pounce', 'play': 'pounce', 'fun': ['look']},
-  'rabbit': {'name': '兔子', 'clips': {
-    'idle':     {'f': [0, 18],    'mode': 'pingpong', 'fps': 10},
-    'walk':     {'f': [19, 43],   'mode': 'loop', 'speed': 110},
-    'run':      {'f': [19, 43],   'mode': 'loop', 'speed': 220, 'fps': 40},
-    'jump':     {'f': [19, 43],   'mode': 'once', 'next': 'idle', 'speed': 120},
-    'tall':     {'f': [44, 56],   'mode': 'once', 'next': 'sit'},
-    'sit':      {'f': [58, 70],   'mode': 'pingpong', 'fps': 10},
-    'liedown':  {'f': [73, 94],   'mode': 'once', 'next': 'lie'},
-    'lie':      {'f': [94, 110],  'mode': 'pingpong', 'fps': 6},
-    'getup':    {'f': [110, 128], 'mode': 'once', 'next': 'idle'},
+  'rabbit': {'name': '兔子', 'size': 0.7, 'clips': {
+    'idle':     {'f': [0, 18],    'mode': 'loop', 'face': 1},
+    'walk':     {'f': [19, 43],   'mode': 'loop', 'face': 1, 'speed': 140},
+    'jump':     {'f': [19, 43],   'mode': 'once', 'face': 1, 'next': 'idle', 'speed': 140},
+    'tall':     {'f': [44, 56],   'mode': 'once', 'face': 1, 'next': 'sit'},
+    'sit':      {'f': [58, 70],   'mode': 'loop', 'face': 1},
+    'liedown':  {'f': [73, 94],   'mode': 'once', 'face': 1, 'next': 'lie'},
+    'lie':      {'f': [94, 110],  'mode': 'loop', 'face': 1},
+    'getup':    {'f': [110, 128], 'mode': 'once', 'face': 1, 'next': 'idle'},
   }, 'jump': 'jump', 'play': 'tall', 'fun': ['tall']},
-  'penguin': {'name': '企鵝', 'clips': {
-    'idle':     {'f': [0, 6],     'mode': 'pingpong', 'fps': 8},
-    'walk':     {'f': [9, 17],    'mode': 'loop', 'speed': 45, 'fps': 14},
-    'run':      {'f': [33, 42],   'mode': 'pingpong', 'speed': 200, 'fps': 10},   # 肚子滑行
-    'jump':     {'f': [20, 30],   'mode': 'once', 'next': 'idle', 'speed': 60},
-    'slideup':  {'f': [43, 57],   'mode': 'once', 'next': 'idle'},
-    'sit':      {'f': [59, 70],   'mode': 'pingpong', 'fps': 8},                   # 正面站著看你
-    'liedown':  {'f': [73, 95],   'mode': 'once', 'next': 'lie'},
-    'lie':      {'f': [95, 110],  'mode': 'pingpong', 'fps': 6},
-    'getup':    {'f': [110, 128], 'mode': 'once', 'next': 'idle'},
-  }, 'jump': 'jump', 'play': 'jump', 'fun': ['jump']},
-  'parrot': {'name': '鸚鵡', 'clips': {
-    'idle':     {'f': [0, 19],    'mode': 'pingpong', 'fps': 10},
-    'walk':     {'f': [31, 41],   'mode': 'loop', 'speed': 140, 'fps': 22, 'fly': True},
-    'run':      {'f': [31, 41],   'mode': 'loop', 'speed': 260, 'fps': 30, 'fly': True},
-    'wings':    {'f': [20, 30],   'mode': 'once', 'next': 'idle'},
-    'jump':     {'f': [31, 41],   'mode': 'once', 'next': 'idle', 'speed': 80},
-    'look':     {'f': [59, 72],   'mode': 'pingpong', 'fps': 8},
-    'sit':      {'f': [0, 19],    'mode': 'pingpong', 'fps': 8},
-    'liedown':  {'f': [76, 92],   'mode': 'once', 'next': 'lie'},
-    'lie':      {'f': [92, 110],  'mode': 'pingpong', 'fps': 6},
-    'getup':    {'f': [110, 130], 'mode': 'once', 'next': 'idle'},
-  }, 'jump': 'jump', 'play': 'wings', 'fun': ['wings', 'look'], 'flies': True},
+  'penguin': {'name': '企鵝', 'size': 0.42, 'clips': {
+    'idle':     {'f': [0, 6],     'mode': 'loop', 'face': 1},
+    'walk':     {'f': [9, 17],    'mode': 'loop', 'face': 1, 'speed': 55},
+    'slide':    {'f': [33, 42],   'mode': 'loop', 'face': 1, 'speed': 200},    # 肚子滑行
+    'jump':     {'f': [20, 30],   'mode': 'once', 'face': 1, 'next': 'idle', 'speed': 60},
+    'slideup':  {'f': [43, 57],   'mode': 'once', 'face': 1, 'next': 'idle'},
+    'sit':      {'f': [59, 70],   'mode': 'loop', 'face': 0},                   # 正面站著看你
+    'liedown':  {'f': [73, 95],   'mode': 'once', 'face': -1, 'next': 'lie'},
+    'lie':      {'f': [95, 110],  'mode': 'loop', 'face': -1},
+    'getup':    {'f': [110, 128], 'mode': 'once', 'face': -1, 'next': 'idle'},
+  }, 'jump': 'jump', 'play': 'jump', 'fun': ['jump'], 'run': 'slide'},
+  'parrot': {'name': '鸚鵡', 'size': 0.5, 'clips': {
+    'idle':     {'f': [0, 19],    'mode': 'loop', 'face': 1},
+    'walk':     {'f': [31, 41],   'mode': 'loop', 'face': 0, 'speed': 200, 'fly': True},
+    'wings':    {'f': [20, 30],   'mode': 'once', 'face': 1, 'next': 'idle'},
+    'look':     {'f': [59, 72],   'mode': 'loop', 'face': -1},
+    'sit':      {'f': [0, 19],    'mode': 'loop', 'face': 1},
+    'liedown':  {'f': [76, 92],   'mode': 'once', 'face': 1, 'next': 'lie'},
+    'lie':      {'f': [92, 110],  'mode': 'loop', 'face': 1},
+    'getup':    {'f': [110, 130], 'mode': 'once', 'face': 1, 'next': 'idle'},
+  }, 'jump': 'wings', 'play': 'wings', 'fun': ['wings', 'look'], 'flies': True},
 }
+
+# 有白色身體部位、白色直接碰到背景的動物（企鵝肚子）：用大半徑閉合把肚子包回來
+WHITE_FILL = {'penguin': {'close': 60, 'rows': 247}}
 
 
 def load_frames(path):
@@ -110,65 +117,44 @@ def load_frames(path):
     return out
 
 
-# 有白色身體部位、而且白色直接碰到背景的動物：用「被身體夾住」的規則把白色補回來
-#   v = 上下都被身體夾住的白色才算身體（最大間距 px）；h = 左右夾住也算
-WHITE_FILL = {'penguin': {'close': 60, 'rows': 247}}
-
-
-def _bracket_fill(colored, maxgap):
-    """同一直行裡，上下兩段身體顏色之間的白色空隙（長度 < maxgap）補成身體"""
-    out = np.zeros_like(colored)
-    for c in range(colored.shape[1]):
-        idx = np.flatnonzero(colored[:, c])
-        if len(idx) < 2:
-            continue
-        gaps = np.diff(idx)
-        for k in np.flatnonzero((gaps > 1) & (gaps < maxgap)):
-            out[idx[k] + 1: idx[k + 1], c] = True
-    return out
-
-
 def _disk(r):
     y, x = np.ogrid[-r:r + 1, -r:r + 1]
     return x * x + y * y <= r * r
 
 
 def cutout(rgb, aid=None):
-    """白底去背：只移除「跟邊框相連」的白色，動物身上的白色（企鵝肚子、狐狸尾巴）保留"""
+    """白底去背：只移除跟邊框相連的白色"""
     mn = rgb.min(axis=2).astype(np.int16)
     white = mn >= 250
     rule = WHITE_FILL.get(aid)
     if rule:
         mx = rgb.max(axis=2).astype(np.int16)
-        shadow = (mn >= 190) & (mx - mn < 18)            # 地上淡淡的灰色陰影不算身體
+        shadow = (mn >= 190) & (mx - mn < 18)
         colored = (mn < 235) & ~shadow
         lab, n = ndi.label(colored)
         if n:
             sizes = ndi.sum(colored, lab, range(1, n + 1))
-            colored = np.isin(lab, 1 + np.flatnonzero(sizes > 150))   # 去掉雜點
-        # 企鵝：白肚子沒有外框線，用大半徑「閉合」把 C 字形身體的開口封起來，肚子就被包進來（腳之間不補）
+            colored = np.isin(lab, 1 + np.flatnonzero(sizes > 150))
         r = rule['close']
         pad = np.pad(colored, r + 2)
-        closed = ndi.binary_closing(pad, structure=_disk(r))[r + 2:-r - 2, r + 2:-r - 2]
+        import cv2
+        k = _disk(r).astype(np.uint8)
+        closed = cv2.morphologyEx(pad.astype(np.uint8), cv2.MORPH_CLOSE, k).astype(bool)[r + 2:-r - 2, r + 2:-r - 2]
         closed = ndi.binary_fill_holes(closed)
         closed[rule['rows']:] = False
-        fill = closed & ~colored
-        white = white & ~fill
+        white = white & ~(closed & ~colored)
     lab, _ = ndi.label(white)
     border = set(np.unique(np.concatenate([lab[0], lab[-1], lab[:, 0], lab[:, -1]]))) - {0}
     bg = np.isin(lab, list(border))
     alpha = (~bg).astype(np.float32)
-    # 邊緣：靠近背景的淺色像素給半透明，避免白邊
     edge = ndi.binary_dilation(bg, iterations=2) & ~bg
     soft = np.clip((255 - mn) / 40.0, 0, 1)
     alpha = np.where(edge, np.minimum(alpha, np.maximum(soft, 0.15)), alpha)
     alpha = ndi.gaussian_filter(alpha, 0.5)
-    rgba = np.dstack([rgb, (alpha * 255).astype(np.uint8)])
-    return rgba
+    return np.dstack([rgb, (alpha * 255).astype(np.uint8)])
 
 
 def palette_from_sheet(path, k=8):
-    """從姿勢參考圖抓每隻剪影的顏色 → 去掉太接近的"""
     im = np.array(Image.open(path).convert('RGB')).astype(np.int16)
     mask = im.min(axis=2) < 225
     lab, n = ndi.label(mask)
@@ -177,8 +163,7 @@ def palette_from_sheet(path, k=8):
         sel = lab == i
         if sel.sum() < 800:
             continue
-        c = np.median(im[sel], axis=0)
-        cols.append(c)
+        cols.append(np.median(im[sel], axis=0))
     cols.sort(key=lambda c: -sum(c))
     out = []
     for c in cols:
@@ -187,50 +172,89 @@ def palette_from_sheet(path, k=8):
     return ['#%02x%02x%02x' % tuple(int(v) for v in c) for c in out[:k]]
 
 
-def build(src):
+def expand_clip(src, s, e, loop):
+    """把原始影格 [s, e) 補成 120 fps。loop 時最後一張也補幀接回第一張"""
+    n = e - s
+    span = n if loop else n - 1                      # 原始影格的時間長度（格）
+    count = max(1, int(round(span * OUT_FPS / SRC_FPS)))
+    out = []
+    cache = {}
+    for j in range(count):
+        pos = j * SRC_FPS / OUT_FPS                  # 原始時間（格）
+        i0 = int(np.floor(pos)); t = pos - i0
+        a = s + i0
+        b = s + ((i0 + 1) % n if loop else min(i0 + 1, n - 1))
+        if t < 0.02 or a == b:
+            out.append(src[a]); continue
+        key = (a, b)
+        if key not in cache:
+            cache = {key: (interp.flow(src[a], src[b]), interp.flow(src[b], src[a]))}
+        fab, fba = cache[key]
+        out.append(interp.between(src[a], src[b], t, fab, fba))
+    return out
+
+
+def build(src_dir, only=None):
     os.makedirs(OUT, exist_ok=True)
+    man_path = os.path.join(OUT, 'manifest.js')
     manifest = {}
+    if only and os.path.exists(man_path):
+        txt = open(man_path, encoding='utf-8').read()
+        manifest = json.loads(txt[txt.index('{'):txt.rindex('}') + 1])
     for aid, cfg in ANIMALS.items():
-        frames = load_frames(os.path.join(src, aid + '.gif'))
+        if only and aid not in only:
+            continue
+        t0 = time.time()
+        frames = load_frames(os.path.join(src_dir, aid + '.gif'))
         used = sorted({i for c in cfg['clips'].values() for i in range(c['f'][0], c['f'][1])})
         cut = {i: cutout(frames[i], aid) for i in used}
-        # 所有用到影格的聯集範圍
         ys, xs = [], []
         for i in used:
-            a = cut[i][:, :, 3] > 20
-            yy, xx = np.where(a)
+            yy, xx = np.where(cut[i][:, :, 3] > 20)
             ys += [yy.min(), yy.max()]; xs += [xx.min(), xx.max()]
         x0, x1 = max(0, min(xs) - 4), min(320, max(xs) + 5)
         y0, y1 = max(0, min(ys) - 4), min(320, max(GROUND + 4, max(ys) + 5))
-        fw, fh = int(round((x1 - x0) * RES)), int(round((y1 - y0) * RES))
-        rows = (len(used) + COLS - 1) // COLS
-        sheet = Image.new('RGBA', (fw * COLS, fh * rows), (0, 0, 0, 0))
-        index = {}
-        for k, i in enumerate(used):
-            fr = Image.fromarray(cut[i]).crop((x0, y0, x1, y1)).resize((fw, fh), Image.LANCZOS)
-            sheet.paste(fr, ((k % COLS) * fw, (k // COLS) * fh))
-            index[i] = k
-        sheet.save(os.path.join(OUT, aid + '.png'), optimize=True)
-        clips = {}
+        res = BASE_RES * min(1.0, cfg['size'])
+        fw, fh = int(round((x1 - x0) * res)), int(round((y1 - y0) * res))
+        crop = {i: cut[i][y0:y1, x0:x1] for i in used}
+        cells, clips = [], {}
         for name, c in cfg['clips'].items():
-            d = dict(c)
-            d['frames'] = [index[i] for i in range(c['f'][0], c['f'][1])]
-            del d['f']
+            loop = c['mode'] == 'loop'
+            seq = expand_clip(crop, c['f'][0], c['f'][1], loop)
+            idx = []
+            for fr in seq:
+                idx.append(len(cells))
+                cells.append(Image.fromarray(fr).resize((fw, fh), Image.LANCZOS))
+            d = {k: v for k, v in c.items() if k != 'f'}
+            d['frames'] = idx
             clips[name] = d
-        pal_path = os.path.join(src, aid + '.jpg')
-        palette = palette_from_sheet(pal_path) if os.path.exists(pal_path) else []
+        rows = (len(cells) + COLS - 1) // COLS
+        sheet = Image.new('RGBA', (fw * COLS, fh * rows), (0, 0, 0, 0))
+        for k, im in enumerate(cells):
+            sheet.paste(im, ((k % COLS) * fw, (k // COLS) * fh))
+        sheet.save(os.path.join(OUT, aid + '.webp'), 'WEBP', quality=88, alpha_quality=95, method=4)
+        old_png = os.path.join(OUT, aid + '.png')
+        if os.path.exists(old_png):
+            os.remove(old_png)
+        pal_path = os.path.join(src_dir, aid + '.jpg')
         manifest[aid] = {
-            'name': cfg['name'], 'file': f'sprites/{aid}.png', 'fw': fw, 'fh': fh, 'cols': COLS,
-            'ax': (160 - x0) * RES, 'ay': (GROUND - y0) * RES, 'res': RES,
-            'clips': clips, 'palette': palette,
+            'name': cfg['name'], 'file': f'sprites/{aid}.webp', 'fw': fw, 'fh': fh, 'cols': COLS,
+            'ax': (160 - x0) * res, 'ay': (GROUND - y0) * res, 'res': res, 'size': cfg['size'], 'fps': OUT_FPS,
+            'clips': clips, 'palette': palette_from_sheet(pal_path) if os.path.exists(pal_path) else [],
             'jump': cfg['jump'], 'play': cfg['play'], 'fun': cfg['fun'],
-            'flies': cfg.get('flies', False),
+            'run': cfg.get('run', 'walk'), 'flies': cfg.get('flies', False),
         }
-        print(f'{aid}: {len(used)} frames, cell {fw}x{fh}, palette {palette}')
-    with open(os.path.join(OUT, 'manifest.js'), 'w', encoding='utf-8') as f:
+        print(f'{aid}: {len(cells)} frames @{OUT_FPS}fps, cell {fw}x{fh}, '
+              f'{os.path.getsize(os.path.join(OUT, aid + ".webp")) / 1e6:.1f} MB, {time.time() - t0:.0f}s', flush=True)
+    with open(man_path, 'w', encoding='utf-8') as f:
         f.write('// 由 tools/build_sprites.py 產生，請勿手動修改\n')
-        f.write('window.SPRITES = ' + json.dumps(manifest, ensure_ascii=False, indent=1) + ';\n')
+        f.write('window.SPRITES = ' + json.dumps(manifest, ensure_ascii=False) + ';\n')
 
 
 if __name__ == '__main__':
-    build(sys.argv[1] if len(sys.argv) > 1 else os.path.join(ROOT, 'source'))
+    args = [a for a in sys.argv[1:] if not a.startswith('--')]
+    only = None
+    if '--only' in sys.argv:
+        only = sys.argv[sys.argv.index('--only') + 1].split(',')
+        args = [a for a in args if a != sys.argv[sys.argv.index('--only') + 1]]
+    build(args[0] if args else os.path.join(ROOT, 'source'), only)

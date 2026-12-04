@@ -22,7 +22,7 @@ const DEFAULTS = {
   enabled: SPECIES.map(([id]) => id),   // 自動出場會從這些動物挑
   spawnEvery: 120,                      // 幾秒追加一隻；0 = 不自動追加
   maxPets: 6,
-  follow: true,
+  mode: 'free',                         // free = 自由活動（偶爾理你）/ follow = 黏人（跟著滑鼠）
   size: 'M',
   look: 'silhouette',
   sound: true,
@@ -32,15 +32,18 @@ let settings = { ...DEFAULTS };
 const settingsFile = () => path.join(app.getPath('userData'), 'settings.json');
 function loadSettings() {
   try { settings = { ...DEFAULTS, ...JSON.parse(fs.readFileSync(settingsFile(), 'utf8')) }; } catch (_) { settings = { ...DEFAULTS }; }
+  if (settings.follow === true && !settings.modeSet) settings.mode = 'free';   // 舊版設定：改成新的預設
+  delete settings.follow;
 }
 function saveSettings() {
   try { fs.writeFileSync(settingsFile(), JSON.stringify(settings, null, 2)); } catch (_) {}
 }
 function setSetting(patch) {
   Object.assign(settings, patch);
+  if (patch.mode) settings.modeSet = true;
   saveSettings();
   send('settings', settings);
-  refreshMenu();
+  if (panel && !panel.isDestroyed()) panel.webContents.send('settings', settings);
 }
 
 let win = null;
@@ -92,63 +95,6 @@ function createWindow() {
   win.on('closed', () => { clearInterval(cursorTimer); win = null; });
 }
 
-function radio(list, key) {
-  return list.map(([value, label]) => ({
-    label, type: 'radio', checked: settings[key] === value,
-    click: () => setSetting({ [key]: value }),
-  }));
-}
-
-function buildMenu() {
-  const enabled = new Set(settings.enabled);
-  return Menu.buildFromTemplate([
-    { label: '馬上叫一隻出來', submenu: SPECIES.map(([id, name]) => ({ label: name, click: () => send('add', id) })).concat([
-      { type: 'separator' },
-      { label: '隨機', click: () => send('add', 'random') },
-    ]) },
-    {
-      label: '出場動物',
-      submenu: SPECIES.map(([id, name]) => ({
-        label: name, type: 'checkbox', checked: enabled.has(id),
-        click: (item) => {
-          const next = new Set(settings.enabled);
-          item.checked ? next.add(id) : next.delete(id);
-          if (next.size === 0) next.add(id);      // 至少留一種
-          setSetting({ enabled: SPECIES.map(([s]) => s).filter((s) => next.has(s)) });
-        },
-      })).concat([
-        { type: 'separator' },
-        { label: '全選', click: () => setSetting({ enabled: SPECIES.map(([s]) => s) }) },
-      ]),
-    },
-    { label: '自動追加', submenu: radio([[0, '關閉'], [30, '每 30 秒'], [120, '每 2 分鐘'], [300, '每 5 分鐘'], [900, '每 15 分鐘']], 'spawnEvery') },
-    { label: '最多幾隻', submenu: radio([[3, '3 隻'], [6, '6 隻'], [10, '10 隻'], [16, '16 隻']], 'maxPets') },
-    { type: 'separator' },
-    { label: '跟著滑鼠走', type: 'checkbox', checked: settings.follow, click: (i) => setSetting({ follow: i.checked }) },
-    { label: '外觀', submenu: radio([['silhouette', '剪影（柔和大地色）'], ['original', '原色']], 'look') },
-    { label: '大小', submenu: radio([['S', '小'], ['M', '中'], ['L', '大']], 'size') },
-    {
-      label: '聲音',
-      submenu: [
-        { label: '開啟聲音', type: 'checkbox', checked: settings.sound, click: (i) => setSetting({ sound: i.checked }) },
-        { type: 'separator' },
-        ...radio([[0.2, '音量：小'], [0.5, '音量：中'], [1, '音量：大']], 'volume'),
-        { type: 'separator' },
-        { label: '試聽', submenu: SPECIES.map(([id, name]) => ({ label: name, click: () => send('test-sound', id) })) },
-        { label: '打開自訂聲音資料夾…', click: openSoundsFolder },
-      ],
-    },
-    { type: 'separator' },
-    { label: '全部去睡覺', click: () => send('sleep-all') },
-    { label: '清除全部寵物', click: () => send('clear') },
-    { type: 'separator' },
-    {
-      label: '開機時自動啟動', type: 'checkbox', checked: app.getLoginItemSettings().openAtLogin,
-      click: (item) => app.setLoginItemSettings({ openAtLogin: item.checked }),
-    },
-    { label: '結束 DeskPets', role: 'quit' },
-  ]);
-}
 // 自訂音檔放在使用者資料夾（安裝版的程式資料夾是唯讀的）
 function soundsDir() { return path.join(app.getPath('userData'), 'sounds'); }
 function openSoundsFolder() {
@@ -170,7 +116,42 @@ ipcMain.on('sound-files', (e) => {
   e.returnValue = out;
 });
 
-function refreshMenu() { if (tray) tray.setContextMenu(buildMenu()); }
+// ───────────── 控制面板（取代一層層的選單） ─────────────
+let panel = null;
+let paused = false;
+function openPanel() {
+  if (panel && !panel.isDestroyed()) { panel.show(); panel.focus(); return; }
+  panel = new BrowserWindow({
+    width: 400, height: 760, resizable: false, maximizable: false, minimizable: !IS_MAC ? true : false,
+    fullscreenable: false, show: false, title: 'DeskPets',
+    titleBarStyle: IS_MAC ? 'hiddenInset' : 'default',
+    autoHideMenuBar: true,
+    backgroundColor: '#f5f1ea',
+    webPreferences: { preload: path.join(__dirname, 'panel-preload.js'), contextIsolation: true, nodeIntegration: false },
+  });
+  panel.loadFile(path.join(__dirname, 'panel.html'));
+  panel.once('ready-to-show', () => { panel.show(); panel.focus(); });
+  panel.on('closed', () => { panel = null; });
+}
+function togglePause() {
+  paused = !paused;
+  if (win && !win.isDestroyed()) paused ? win.hide() : win.showInactive();
+  refreshMenu();
+  if (panel && !panel.isDestroyed()) panel.webContents.send('paused', paused);
+}
+
+// 系統匣只留最常用的幾個
+function buildMenu() {
+  return Menu.buildFromTemplate([
+    { label: '打開控制面板', click: openPanel },
+    { label: '叫一隻出來', click: () => send('add', 'random') },
+    { label: paused ? '讓牠們回來' : '暫時藏起來', click: togglePause },
+    { type: 'separator' },
+    { label: '結束 DeskPets', role: 'quit' },
+  ]);
+}
+let trayMenu = null;
+function refreshMenu() { trayMenu = buildMenu(); }
 
 function createTray() {
   const icon = nativeImage.createFromPath(path.join(__dirname, 'assets', IS_MAC ? 'trayTemplate.png' : 'tray.png'));
@@ -178,9 +159,23 @@ function createTray() {
   tray = new Tray(icon);
   tray.setToolTip('DeskPets 桌面萌寵');
   refreshMenu();
-  // Windows：左鍵點系統匣圖示也打開選單
-  tray.on('click', () => { if (!IS_MAC) tray.popUpContextMenu(); });
+  // 左鍵：控制面板；右鍵：快速選單
+  tray.on('click', openPanel);
+  tray.on('right-click', () => tray.popUpContextMenu(trayMenu));
 }
+
+ipcMain.handle('panel:get', () => ({ settings, paused, loginItem: app.getLoginItemSettings().openAtLogin, species: SPECIES }));
+ipcMain.on('panel:set', (_e, patch) => setSetting(patch));
+ipcMain.on('panel:action', (_e, { action, id }) => {
+  if (action === 'add') send('add', id || 'random');
+  else if (action === 'test-sound') send('test-sound', id);
+  else if (action === 'sleep-all') send('sleep-all');
+  else if (action === 'clear') send('clear');
+  else if (action === 'pause') togglePause();
+  else if (action === 'sounds-folder') openSoundsFolder();
+  else if (action === 'quit') app.quit();
+});
+ipcMain.on('panel:login', (_e, on) => app.setLoginItemSettings({ openAtLogin: !!on }));
 
 ipcMain.on('set-ignore', (_e, ignore) => {
   if (win && !win.isDestroyed()) win.setIgnoreMouseEvents(!!ignore, { forward: true });
@@ -202,10 +197,11 @@ app.whenReady().then(() => {
   loadSettings();
   createWindow();
   createTray();
+  if (!settings.seenPanel) { settings.seenPanel = true; saveSettings(); openPanel(); }
   screen.on('display-metrics-changed', fitToDisplay);
   screen.on('display-added', fitToDisplay);
   screen.on('display-removed', fitToDisplay);
 });
 
 app.on('window-all-closed', () => app.quit());
-app.on('second-instance', () => { if (tray) tray.popUpContextMenu(); });
+app.on('second-instance', openPanel);

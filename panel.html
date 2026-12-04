@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self' 'unsafe-inline'">
+<title>DeskPets</title>
+<link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="paw">🐾</span> DeskPets</div>
+    <button id="pause" class="ghost">暫時藏起來</button>
+  </header>
+
+  <main>
+    <section>
+      <h2>動物 <small>打勾的會自己出場</small></h2>
+      <div id="animals" class="animals"></div>
+    </section>
+
+    <section>
+      <h2>行為</h2>
+      <div class="seg" data-key="mode">
+        <button data-v="free">自由活動</button>
+        <button data-v="follow">黏人模式</button>
+      </div>
+      <p class="hint" id="modeHint"></p>
+    </section>
+
+    <section>
+      <h2>自動出場</h2>
+      <div class="seg" data-key="spawnEvery">
+        <button data-v="0">關閉</button>
+        <button data-v="30">30 秒</button>
+        <button data-v="120">2 分</button>
+        <button data-v="300">5 分</button>
+        <button data-v="900">15 分</button>
+      </div>
+      <div class="row">
+        <label for="max">同時最多</label>
+        <input id="max" type="range" min="1" max="16" step="1">
+        <output id="maxOut"></output>
+      </div>
+    </section>
+
+    <section class="two">
+      <div>
+        <h2>外觀</h2>
+        <div class="seg" data-key="look">
+          <button data-v="silhouette">剪影</button>
+          <button data-v="original">原色</button>
+        </div>
+      </div>
+      <div>
+        <h2>大小</h2>
+        <div class="seg" data-key="size">
+          <button data-v="S">小</button>
+          <button data-v="M">中</button>
+          <button data-v="L">大</button>
+        </div>
+      </div>
+    </section>
+
+    <section>
+      <h2>聲音</h2>
+      <div class="row">
+        <label class="switch"><input id="sound" type="checkbox"><span></span></label>
+        <input id="volume" type="range" min="0" max="1" step="0.05">
+        <button id="soundsFolder" class="link">自訂聲音…</button>
+      </div>
+    </section>
+
+    <section class="actions">
+      <button data-action="sleep-all">全部去睡覺</button>
+      <button data-action="clear">清除全部</button>
+      <label class="check"><input id="login" type="checkbox"> 開機時自動啟動</label>
+    </section>
+  </main>
+
+  <footer><button data-action="quit" class="link quiet">結束 DeskPets</button></footer>
+
+  <script src="sprites/manifest.js"></script>
+  <script src="panel.js"></script>
+</body>
+</html>
