@@ -134,21 +134,25 @@
 
   // 頁首：DeskPets 的貓走過去
   const cv = document.getElementById('stage'), cx = cv.getContext('2d');
-  const strip = new Image(); strip.src = 'cat-walk.png';
-  const FW = 155, FH = 124, N = 21, AX = 76, AY = 119, SC = 0.95;
+  const strip = new Image(); strip.src = 'cat-walk.webp';
+  // 120 fps 走路循環；素材本身朝左，往右走時要鏡像，速度依步幅校正（不滑步）
+  const FW = 153, FH = 122, N = 101, AX = 74.8, AY = 116.6, SC = 0.95, FPS = 120, SPEED = 47.1 * SC;
   const tint = document.createElement('canvas'); tint.width = FW; tint.height = FH;
   const tc = tint.getContext('2d');
-  let x = -120, t0 = performance.now();
+  let x = -120, t0 = performance.now(), last = t0;
   function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000); last = now;
     const dpr = window.devicePixelRatio || 1, w = cv.clientWidth, h = cv.clientHeight;
     if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr; }
     cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, w, h);
     if (strip.complete && strip.naturalWidth) {
-      const f = Math.floor((now - t0) / 40) % N;
+      const f = Math.floor((now - t0) / 1000 * FPS) % N;
       tc.globalCompositeOperation = 'copy'; tc.drawImage(strip, f * FW, 0, FW, FH, 0, 0, FW, FH);
       tc.globalCompositeOperation = 'source-in'; tc.fillStyle = getComputedStyle(document.documentElement).getPropertyValue('--fur'); tc.fillRect(0, 0, FW, FH);
-      x += 0.9; if (x > w + 120) x = -120;
-      cx.drawImage(tint, x - AX * SC, h - 18 - AY * SC, FW * SC, FH * SC);
+      x += SPEED * dt; if (x > w + 120) x = -120;
+      cx.save(); cx.translate(x, 0); cx.scale(-1, 1);
+      cx.drawImage(tint, -AX * SC, h - 18 - AY * SC, FW * SC, FH * SC);
+      cx.restore();
     }
     requestAnimationFrame(frame);
   }
