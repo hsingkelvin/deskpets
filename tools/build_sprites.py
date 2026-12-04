@@ -109,12 +109,33 @@ WHITE_FILL = {'penguin': {'close': 60, 'rows': 247}}
 
 
 def load_frames(path):
+    """回傳 (影格, 每格毫秒)。GIF 裡同時有 40ms 與 50ms 的格，要照實際時間播"""
     g = Image.open(path)
-    out = []
+    out, dur = [], []
     for i in range(g.n_frames):
         g.seek(i)
         out.append(np.array(g.convert('RGB')))
-    return out
+        dur.append(min(int(g.info.get('duration', 40) or 40), 100))
+    return out, dur
+
+
+def ghost_scores(frames):
+    """原素材每隔約 10 格有一張「交叉淡化」的殘影格（半透明的腳），抓出來跳過"""
+    import cv2
+    sc = []
+    for rgb in frames:
+        x = rgb.astype(np.int16); mn = x.min(2)
+        fur = mn < 185
+        pale = ((mn >= 185) & (mn < 245)).astype(np.uint8)
+        pale = cv2.morphologyEx(pale, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        sc.append(pale.sum() / max(1, fur.sum()))
+    sc = np.array(sc)
+    ghost = np.zeros(len(sc), bool)
+    for i in range(len(sc)):
+        nb = np.r_[sc[max(0, i - 3):i], sc[i + 1:i + 4]]
+        base = np.median(nb) if len(nb) else 0
+        ghost[i] = sc[i] - base > 0.0008 and sc[i] > 1.6 * base
+    return ghost
 
 
 def _disk(r):
@@ -172,26 +193,93 @@ def palette_from_sheet(path, k=8):
     return ['#%02x%02x%02x' % tuple(int(v) for v in c) for c in out[:k]]
 
 
-def expand_clip(src, s, e, loop):
-    """把原始影格 [s, e) 補成 120 fps。loop 時最後一張也補幀接回第一張"""
-    n = e - s
-    span = n if loop else n - 1                      # 原始影格的時間長度（格）
-    count = max(1, int(round(span * OUT_FPS / SRC_FPS)))
-    out = []
-    cache = {}
-    for j in range(count):
-        pos = j * SRC_FPS / OUT_FPS                  # 原始時間（格）
-        i0 = int(np.floor(pos)); t = pos - i0
-        a = s + i0
-        b = s + ((i0 + 1) % n if loop else min(i0 + 1, n - 1))
-        if t < 0.02 or a == b:
-            out.append(src[a]); continue
-        key = (a, b)
-        if key not in cache:
-            cache = {key: (interp.flow(src[a], src[b]), interp.flow(src[b], src[a]))}
-        fab, fba = cache[key]
-        out.append(interp.between(src[a], src[b], t, fab, fba))
+LOCOMOTION = {'walk', 'stalk', 'slide'}
+
+
+def harden(rgba):
+    """不透明度二值化（保留一點邊緣柔化）：補幀時兩種腿位不會疊成半透明殘影，
+    而是前半段顯示舊腿位、後半段換成新腿位，跟手繪動畫一樣乾淨"""
+    a = rgba[:, :, 3].astype(np.float32) / 255.0
+    a = np.clip((a - 0.42) / 0.16, 0, 1)
+    a = a * a * (3 - 2 * a)
+    out = rgba.copy()
+    out[:, :, 3] = (a * 255).astype(np.uint8)
     return out
+
+
+def _motion(a, b, fab):
+    m = (a[:, :, 3] > 40) | (b[:, :, 3] > 40)
+    return float(np.hypot(fab[:, :, 0], fab[:, :, 1])[m].mean()) if m.any() else 0.0
+
+
+def _seam_cost(raw, s, e):
+    d = lambda i, j: float(np.abs(raw[i].astype(np.int16) - raw[j].astype(np.int16)).mean())
+    steps = [d(i, i + 1) for i in range(s, e - 1)]
+    return d(e - 1, s) / max(1e-3, float(np.median(steps)))
+
+
+def best_loop(raw, ghost, s, e):
+    """循環片段：在設定範圍附近 ±3 格找「最後一張最接近第一張」的切點，減少每圈的跳動"""
+    best = (_seam_cost(raw, s, e), s, e)
+    for s2 in range(max(0, s - 3), s + 4):
+        for e2 in range(max(s2 + 5, e - 3), min(len(raw), e + 4)):
+            if (e2 - s2) < 0.85 * (e - s):
+                continue
+            if ghost[s2] or ghost[e2 - 1]:
+                continue
+            c = _seam_cost(raw, s2, e2) * (1 + 0.03 * abs((e2 - s2) - (e - s)))
+            if c < best[0] - 0.05:
+                best = (c, s2, e2)
+    return best[1], best[2]
+
+
+def expand_clip(src, dur, ghost, s, e, loop, retime):
+    """把原始影格 [s, e) 補成 120 fps。
+    - 照 GIF 真實的 40/50ms 時間軸播放
+    - 跳過交叉淡化的殘影格，改用光流補出真正的動作
+    - loop：最後一張也補幀接回第一張
+    - retime（走路類）：依每段實際動作量重新分配時間，消除「停一下、衝一下」的頓挫
+    回傳 (影格list, 片段總秒數)"""
+    keys = [i for i in range(s, e) if not ghost[i]] or list(range(s, e))
+    # 每張保留影格持續到下一張保留影格為止（被拿掉的殘影格時間併進來）
+    ms = []
+    for k, i in enumerate(keys):
+        j = keys[k + 1] if k + 1 < len(keys) else e
+        ms.append(sum(dur[i:j]))
+    pairs = [(keys[k], keys[k + 1]) for k in range(len(keys) - 1)]
+    if loop:
+        pairs.append((keys[-1], keys[0]))
+    else:
+        ms = ms[:-1] or [dur[s]]
+    flows = {}
+    for a, b in pairs:
+        if (a, b) not in flows:
+            flows[(a, b)] = (interp.flow(src[a], src[b]), interp.flow(src[b], src[a]))
+    if retime and pairs:
+        mot = np.array([_motion(src[a], src[b], flows[(a, b)][0]) for a, b in pairs]) + 0.15
+        T = float(sum(ms))
+        w = 0.3 * np.array(ms) / T + 0.7 * mot / mot.sum()
+        ms = list(w / w.sum() * T)
+    T = float(sum(ms))
+    if not pairs:
+        return [src[s]], T / 1000
+    edges = np.cumsum([0] + ms)
+    count = max(1, int(round(T * OUT_FPS / 1000)))
+    if not loop:
+        count += 1
+    out = []
+    for j in range(count):
+        t = min(j * 1000 / OUT_FPS, T)
+        k = min(int(np.searchsorted(edges, t, side='right') - 1), len(pairs) - 1)
+        u = float((t - edges[k]) / max(1e-6, ms[k]))
+        a, b = pairs[k]
+        if u < 0.02:
+            out.append(src[a]); continue
+        if u > 0.98:
+            out.append(src[b]); continue
+        fab, fba = flows[(a, b)]
+        out.append(interp.between(src[a], src[b], u, fab, fba))
+    return out, T / 1000
 
 
 def build(src_dir, only=None):
@@ -205,8 +293,15 @@ def build(src_dir, only=None):
         if only and aid not in only:
             continue
         t0 = time.time()
-        frames = load_frames(os.path.join(src_dir, aid + '.gif'))
-        used = sorted({i for c in cfg['clips'].values() for i in range(c['f'][0], c['f'][1])})
+        frames, dur = load_frames(os.path.join(src_dir, aid + '.gif'))
+        ghost = ghost_scores(frames)
+        ranges = {}
+        for name, c in cfg['clips'].items():
+            s0, e0 = c['f']
+            if c['mode'] == 'loop' and name in LOCOMOTION:
+                s0, e0 = best_loop(frames, ghost, s0, e0)
+            ranges[name] = (s0, e0)
+        used = sorted({i for (a, b) in ranges.values() for i in range(a, b)})
         cut = {i: cutout(frames[i], aid) for i in used}
         ys, xs = [], []
         for i in used:
@@ -220,12 +315,19 @@ def build(src_dir, only=None):
         cells, clips = [], {}
         for name, c in cfg['clips'].items():
             loop = c['mode'] == 'loop'
-            seq = expand_clip(crop, c['f'][0], c['f'][1], loop)
+            s0, e0 = ranges[name]
+            seq, secs = expand_clip(crop, dur, ghost, s0, e0, loop, name in LOCOMOTION)
+            n_g = int(ghost[s0:e0].sum())
+            note = f' [{c["f"][0]},{c["f"][1]})→[{s0},{e0})' if (s0, e0) != tuple(c['f']) else ''
+            print(f'   {name}: {secs:.2f}s, 殘影格 {n_g}{note}', flush=True)
             idx = []
             for fr in seq:
                 idx.append(len(cells))
-                cells.append(Image.fromarray(fr).resize((fw, fh), Image.LANCZOS))
+                cells.append(Image.fromarray(harden(fr)).resize((fw, fh), Image.LANCZOS))
             d = {k: v for k, v in c.items() if k != 'f'}
+            if d.get('speed') and loop:
+                # speed 是以「原格數 / 25fps」估的步幅速度；換成真實片段長度後同步修正
+                d['speed'] = round(d['speed'] * ((e0 - s0) / SRC_FPS) / secs * ((c['f'][1] - c['f'][0]) / (e0 - s0)), 1)
             d['frames'] = idx
             clips[name] = d
         rows = (len(cells) + COLS - 1) // COLS

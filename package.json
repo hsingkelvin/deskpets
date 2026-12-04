@@ -1,7 +1,7 @@
 {
   "name": "deskpets",
   "productName": "DeskPets",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "桌面萌寵：在電腦桌面上走來走去的小動物（貓咪、柴犬、狐狸、兔子、企鵝、鸚鵡）",
   "main": "main.js",
   "scripts": {
